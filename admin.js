@@ -1,6 +1,19 @@
 (() => {
   const bin = document.querySelector('.cio');
   if (!bin) return;
+  const settings=bin.querySelector('#cio-settings');
+  if (settings) {
+    const auto=settings.elements.auto, optimize=settings.elements.auto_commit;
+    const sync=()=>{
+      if (optimize.checked) auto.checked=true;
+      auto.disabled=optimize.checked;
+    };
+    sync();
+    settings.addEventListener('change',()=>{
+      sync();
+      settings.querySelector('[data-saved]').textContent='Unsaved changes · Choose Save settings to apply';
+    });
+  }
   const boxes = () => [...bin.querySelectorAll('input[form="cio-batch"]')];
   const all = bin.querySelector('[data-all]');
   const batch = bin.querySelector('[data-batch]');
@@ -8,7 +21,7 @@
     const selected = boxes();
     const n = selected.filter(input => input.checked).length;
     batch.disabled = !n;
-    batch.textContent = n ? 'Commit selected (' + n + ')' : 'Commit selected';
+    batch.textContent = n ? 'Approve & Optimize Selected (' + n + ')' : 'Approve & Optimize Selected';
     all.checked = n > 0 && n === selected.length;
     all.indeterminate = n > 0 && n < selected.length;
     all.disabled = !selected.length;
@@ -22,9 +35,9 @@
   const feedback = bin.querySelector('.cio-feedback');
   function nextPreview(card) {
     const cards = [...bin.querySelectorAll('article')];
-    const next = cards.slice(cards.indexOf(card)+1).find(c => c.querySelector('[data-open]') && !c.querySelector('input[form="cio-batch"]'));
+    const next = cards.slice(cards.indexOf(card)+1).find(c => c.querySelector('[data-open]'));
     if (next) next.querySelector('[data-open]').click();
-    else feedback.textContent = 'End of this page. Select the reviewed images you want to commit.';
+    else feedback.textContent = 'End of this page. Select any images you want to optimize.';
   }
   bin.addEventListener('click', async event => {
       const target = event.target;
@@ -48,14 +61,19 @@
           await img.decode();
           if (!img.naturalWidth) throw Error();
         }));
-        status.textContent = 'Both images loaded. Commit keeps the originals.';
-        review.disabled = false;
+        status.textContent = 'Both images loaded. Optimization keeps the originals.';
+        review.disabled = review.hasAttribute('data-scanning');
       } catch { status.textContent = 'Both images must load before review. Check the images or analyze again.'; }
   });
   bin.addEventListener('submit', async event => {
       const form = event.target;
       const job = form.querySelector('input[name=job]')?.value;
-      if (['review','lock','unlock'].includes(job)) {
+      if (job==='optimize_batch') {
+        const count=boxes().filter(i=>i.checked).length;
+        if (!count || !confirm('Approve & Optimize '+count+' selected images? Originals will be kept.')) event.preventDefault();
+        return;
+      }
+      if (['lock','unlock'].includes(job)) {
         event.preventDefault();
         const card = form.closest('article');
         const modal = card.querySelector('dialog[open]');
@@ -73,7 +91,7 @@
           if (!next) throw Error('Refresh the media bin.');
           modal?.close();
           card.replaceWith(next);
-          feedback.textContent = job==='review' ? 'Review saved. Select images to commit.' : 'Image ' + job + 'ed.';
+          feedback.textContent = 'Image ' + job + 'ed.';
           update();
           next.querySelector('button')?.focus({preventScroll:true});
         } catch(err) {

@@ -78,10 +78,12 @@ function clean_generated($r) {
 }
 function discard($id) {
     clean_generated(field($id,'stage'));
-    foreach (['stage','reviewed','pending','attempts','error','preview_bytes','analysis_bytes','potential'] as $key)
+    foreach (['stage','reviewed','bulk_approved','pending','new_upload','attempts','error','preview_bytes','analysis_bytes','potential'] as $key)
         delete_post_meta($id,'_cio_'.$key);
 }
 function forget_attachment($id) {
+    clear_crops($id);
+    wp_clear_scheduled_hook('cio_refresh_crops',[$id]);
     discard($id);
     $r=field($id,'result');
     if ($r) {
@@ -104,7 +106,11 @@ function original_paths($meta) {
     $main=$meta['file'];
     $dir=dirname($main)==='.' ? '' : dirname($main).'/';
     $paths=[$main=>'full'];
-    foreach ($meta['sizes'] ?? [] as $s) {
+    foreach ($meta['sizes'] ?? [] as $name=>$s) {
+        // Elementor owns these regenerable crops outside the attachment's date folder.
+        // Handle them separately from originals, savings and recovery.
+        if (preg_match('~^elementor_custom_[0-9]+x[0-9]+$~D',$name) &&
+            preg_match('~^elementor/thumbs/[^./\\\\:%?#\x00-\x1f][^/\\\\:%?#\x00-\x1f]*\.(?:jpe?g|png)$~iD',$s['file'] ?? '')) continue;
         if (!empty($s['file']) && preg_match('/\.(jpe?g|png)$/iD',$s['file'])) {
             ensure(wp_basename($s['file'])===$s['file'],'Unsupported thumbnail path.');
             $paths[$dir.$s['file']]='size';
@@ -196,6 +202,7 @@ function optimize($id) {
     }
     clean_generated($previous);
     delete_post_meta($id,'_cio_reviewed');
+    delete_post_meta($id,'_cio_bulk_approved');
     delete_post_meta($id,'_cio_error');
     store_field($id,'preview_bytes',$disk);
     store_field($id,'analysis_bytes',$source);
@@ -240,11 +247,24 @@ function act($id,$job,$token='') {
     $r=field($id,'stage');
     ensure($r && !$r['errors'] && $r['files'] && $token===$r['token'] && !field($id,'pending'),'Review the current preview first.');
     ensure(!field($id,'error'),'Analysis reported an error. Analyze again.');
+    if ($job==='optimize' || $job==='optimize_selected') {
+        ensure(!get_option('cio_scan') && workflow_candidate($id),'Preview unavailable. Finish any library scan and refresh.');
+        commit_preview($id,$r,$job==='optimize_selected' ? 'bulk' : 'individual');
+        return;
+    }
     if ($job==='review') {
+        delete_post_meta($id,'_cio_bulk_approved');
         store_field($id,'reviewed',$token);
         return;
     }
-    ensure($job==='commit' && field($id,'reviewed')===$token,'Visual review required before commit.');
+    ensure($job==='commit' && field($id,'reviewed')===$token,'Approve this preview before committing.');
+    commit_preview($id,$r,field($id,'bulk_approved')===$token ? 'bulk' : 'visual');
+}
+
+function commit_preview($id,$r,$method) {
+    ensure(!frozen($id) && !field($id,'pending') && !field($id,'error') &&
+        (field($id,'stage')['token'] ?? '')===$r['token'],'Preview unavailable or changed.');
+    $r['approval']=$method;
     validate_image($id,$r);
     $old=field($id,'result');
     try {
@@ -259,7 +279,9 @@ function act($id,$job,$token='') {
     delete_post_meta($id,'_cio_stage');
     foreach (['disk','source','saved','reclaim'] as $k) store_field($id,$k,$r[$k]);
     store_field($id,'retained',$r['source']);
-    foreach (['reviewed','preview_bytes','analysis_bytes','potential','archive_hash'] as $k) delete_post_meta($id,'_cio_'.$k);
+    foreach (['reviewed','bulk_approved','preview_bytes','analysis_bytes','potential','archive_hash'] as $k) delete_post_meta($id,'_cio_'.$k);
+    clear_crops($id);
+    if (crop_sources($id)) wp_schedule_single_event(time()+10,'cio_refresh_crops',[$id]);
     if ($old) {
         unmap($id,$old);
         clean_generated($old);

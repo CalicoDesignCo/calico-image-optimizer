@@ -52,9 +52,10 @@ add_action('wp_abilities_api_init',function() {
 add_action('admin_menu',function() {
     $page=add_media_page('Calico Image Optimizer','Image Optimizer','manage_options','calico-images',__NAMESPACE__.'\dashboard');
     add_action("load-$page",function() {
-        wp_enqueue_style('cio',plugins_url('admin.css',__FILE__),[],'1.2.0');
-        wp_enqueue_script('cio-bulk',plugins_url('bulk.js',__FILE__),[],'1.2.0',true);
-        wp_enqueue_script('cio',plugins_url('admin.js',__FILE__),[],'1.2.0',true);
+        wp_enqueue_style('cio',plugins_url('admin.css',__FILE__),[],'1.5.0');
+        wp_enqueue_script('cio-workflow',plugins_url('workflow.js',__FILE__),[],'1.5.0',true);
+        wp_enqueue_script('cio-bulk',plugins_url('bulk.js',__FILE__),[],'1.5.0',true);
+        wp_enqueue_script('cio',plugins_url('admin.js',__FILE__),[],'1.5.0',true);
     });
 });
 
@@ -65,7 +66,7 @@ function controls($id) {
     if (!current_user_can('manage_options') || !current_user_can('edit_post',$id)) return '';
     if (!in_array(get_post_mime_type($id),['image/jpeg','image/png'],true) && !field($id,'recovery')) return '';
     $status=field($id,'locked') ? 'Locked' : (field($id,'recovery') ? 'Rollback available' :
-        (field($id,'stage') ? 'Review' : (field($id,'result') ? 'Committed' : 'Analyze')));
+        (field($id,'stage') ? 'Review' : (field($id,'result') ? 'Optimized' : 'Analyze')));
     return '<a href="'.esc_url(bin_url(['image'=>$id])).'">'.esc_html($status).'</a>';
 }
 add_filter('manage_media_columns',function($cols) {
@@ -95,11 +96,11 @@ add_action('admin_post_cio_run',function() {
     $id=absint($_POST['id'] ?? 0);
     $token=sanitize_key($_POST['token'] ?? '');
     $messages=['scan'=>'Analysis started. Visitors still see the current versions.','stop'=>'Library scan stopped.',
-        'tick'=>'Batch processed.','save'=>'Settings saved. Analyze again to preview new settings.',
-        'review'=>'Visual check recorded. Commit when ready.','lock'=>'Locked until you unlock this image.',
+        'tick'=>'Batch processed.','save'=>'Settings saved.', 'optimize'=>'Image optimized. Original kept.',
+        'review'=>'Previous approval recorded. Choose Approve & Optimize when ready.','lock'=>'Locked until you unlock this image.',
         'unlock'=>'Image unlocked.','delete'=>'Originals removed. Keep your ZIP for rollback.',
-        'rollback'=>'Original files and attachment metadata restored. Committed delivery is still active.',
-        'restore'=>'Original delivery restored.','discard'=>'Preview discarded.','commit'=>'Committed. Originals kept indefinitely.'];
+        'rollback'=>'Original files and attachment metadata restored. Delivery settings are unchanged.',
+        'restore'=>'Original delivery restored.','discard'=>'Preview discarded.','commit'=>'Optimized. Originals kept indefinitely.'];
     $message=$messages[$job] ?? 'Queued for analysis.';
     $error=false;
     try {
@@ -107,22 +108,25 @@ add_action('admin_post_cio_run',function() {
             $opts=['quality'=>max(40,min(100,absint($_POST['quality'] ?? 82))),
                    'width'=>max(640,min(8192,absint($_POST['width'] ?? 2560)))];
             foreach (['auto','serve','avif','backgrounds','loading'] as $key) $opts[$key]=isset($_POST[$key]);
+            $opts['auto_commit']=isset($_POST['auto_commit']);
+            if ($opts['auto_commit']) $opts['auto']=true;
             update_option('cio_settings',$opts,true);
             invalidate();
         } elseif ($job==='scan') start_scan();
         elseif ($job==='stop') delete_option('cio_scan');
         elseif ($job==='tick') tick();
-        elseif ($job==='batch') {
+        elseif ($job==='retry_paths') $message=retry_paths($token).' images queued for preview only.';
+        elseif ($job==='optimize_batch') {
             $chosen=(array)($_POST['chosen'] ?? []);
-            ensure(count($chosen)>0 && count($chosen)<=12,'Select reviewed images first.');
+            ensure(count($chosen)>0 && count($chosen)<=12,'Select eligible images first.');
             $count=0;
             foreach ($chosen as $key=>$value) {
                 $key=absint($key);
                 authorize($key);
-                with_image($key,function() use ($key,$value){ act($key,'commit',sanitize_key($value)); });
+                with_image($key,function() use ($key,$value){ act($key,'optimize_selected',sanitize_key($value)); });
                 $count++;
             }
-            $message="$count images committed. All originals kept.";
+            $message="$count images optimized. All originals kept.";
         } else {
             authorize($id);
             $temp=with_image($id,function() use ($id,$job,$token) {
@@ -147,7 +151,7 @@ add_action('admin_post_cio_run',function() {
         }
     } catch (\Throwable $e) {
         $error=true;
-        $message=(!empty($count) ? "$count committed before stopping. " : '').
+        $message=(!empty($count) ? "$count optimized before stopping. " : '').
             ($e instanceof \RuntimeException ? $e->getMessage() : 'Operation stopped. Check the image status and server logs.');
     }
     if (!empty($_POST['inline']) && in_array($job,['review','lock','unlock'],true)) {
@@ -191,10 +195,11 @@ function review_dialog($id,$r) {
     } ?>
     </div>
     <p class="cio-load" role="status">Loading both images…</p>
-    <?php form_start('review',$id,$r['token']); ?>
-    <div class="cio-buttons"><button class="button button-primary" disabled data-review>I visually checked this version</button>
+    <?php form_start('optimize',$id,$r['token']); ?>
+    <?php if (get_option('cio_scan')) echo '<p>Finish the scan to optimize this preview.</p>'; ?>
+    <div class="cio-buttons"><button class="button button-primary" disabled data-review <?php if (get_option('cio_scan')) echo 'data-scanning'; ?>>Approve &amp; Optimize</button>
     <button class="button" type="button" data-next>Skip to next</button>
-    <button type="button" class="button" data-lock>Lock without committing</button></div></form>
+    <button type="button" class="button" data-lock>Lock image</button></div></form>
     </dialog>
     <?php
 }
@@ -219,7 +224,7 @@ function storage_actions($id,$r,$recovery) {
         $attrs.=' data-routes="'.esc_attr(wp_json_encode(array_values(array_unique($routes)))).'"';
     }
     form_start($recovery?'rollback':'delete',$id,$token,$attrs);
-    if ($recovery) echo '<p>Upload the original ZIP. This restores the files and WordPress metadata, keeping the committed delivery settings.</p>';
+    if ($recovery) echo '<p>Upload the original ZIP. This restores the files and WordPress metadata, keeping the current delivery settings.</p>';
     echo '<label>Recovery ZIP for #'.(int)$id.'<input type="file" name="archive" accept=".zip" required></label>';
     if (!$recovery) echo '<label><input type="checkbox" required name="confirm"> I checked this version and saved the ZIP. Delete only the verified originals.</label>';
     echo '<button class="button '.($recovery?'':'cio-danger').'">'.($recovery?'Roll back deletion':'Verify ZIP and delete originals').'</button><p role="status"></p></form></details>';
@@ -236,13 +241,18 @@ function card($id) {
     $error=field($id,'error');
     $state=$recovery ? 'Recovery ZIP required' : ($pending ? 'Queued' : ($excluded ? 'Excluded' :
         ($error ? 'Needs attention' : ($stage ? ($reviewed ? 'Reviewed' : ($stage['files']?'Check preview':'No smaller copy')) :
-        ($active?'Committed · originals kept':'Original')))));
+        ($active?'Optimized · originals kept':'Original')))));
+    if ($reviewed && field($id,'bulk_approved')===$stage['token']) $state='Bulk approved';
+    if (!$stage && $active && !$recovery && !$pending && !$error && !$excluded) {
+        if (($active['approval'] ?? '')==='automatic') $state='Auto-optimized · originals kept';
+        if (($active['approval'] ?? '')==='bulk') $state='Bulk optimized · originals kept';
+    }
     $r=$stage ?: $active;
     $thumb=wp_get_attachment_image_url($id,'medium') ?: wp_get_attachment_url($id);
     ?>
     <article data-id="<?php echo (int)$id; ?>">
     <div class="cio-thumb"><img loading="lazy" alt="" src="<?php echo esc_url($thumb); ?>">
-    <?php if ($reviewed && !$locked && !$pending && !$error) { ?>
+    <?php if ($stage && !get_option('cio_scan') && workflow_candidate($id)) { ?>
     <label><input type="checkbox" form="cio-batch" name="chosen[<?php echo (int)$id; ?>]" value="<?php echo esc_attr($stage['token']); ?>"> Select</label>
     <?php } ?></div>
     <div class="cio-inner">
@@ -258,7 +268,7 @@ function card($id) {
         elseif (!$pending) {
             if ($stage && $stage['files'] && !$error) {
                 review_dialog($id,$stage);
-                if ($reviewed) button('commit','Commit',$id,$stage['token'],true);
+                if (!get_option('cio_scan') && workflow_candidate($id)) button('optimize','Approve & Optimize',$id,$stage['token'],true);
             }
             button('analyze','Analyze',$id);
             button('detail','Fine text',$id);
@@ -279,7 +289,10 @@ function dashboard() {
     $o=settings();
     $notice=get_transient('cio_notice_'.get_current_user_id());
     if ($notice) delete_transient('cio_notice_'.get_current_user_id());
-    $filters=['all'=>'All images','stage'=>'Analyzed','reviewed'=>'Reviewed','locked'=>'Locked','result'=>'Committed','recovery'=>'Rollback','error'=>'Issues'];
+    $filters=['all'=>'All images','stage'=>'Analyzed','locked'=>'Locked','result'=>'Optimized','recovery'=>'Rollback','error'=>'Issues'];
+    $retry_ids=wp_parse_id_list(get_option('cio_last_retry',[]));
+    if ($s['reviewed']) $filters['reviewed']='Previously approved';
+    if ($retry_ids) $filters['retry']='Last retry';
     $view=sanitize_key($_GET['view'] ?? 'all');
     if (!isset($filters[$view])) $view='all';
     $search=sanitize_text_field(wp_unslash($_GET['find'] ?? ''));
@@ -289,7 +302,8 @@ function dashboard() {
         return $wpdb->prepare("EXISTS (SELECT 1 FROM $wpdb->postmeta m WHERE m.post_id=p.ID AND m.meta_key=%s)",'_cio_'.$key);
     };
     $where=" FROM $wpdb->posts p WHERE p.post_type='attachment' AND p.post_status='inherit' AND (p.post_mime_type IN ('image/jpeg','image/png') OR ".$has('recovery').')';
-    if ($view!=='all') $where.=' AND '.$has($view);
+    if ($view==='retry') $where.=' AND p.ID IN ('.implode(',',$retry_ids).')';
+    elseif ($view!=='all') $where.=' AND '.$has($view);
     if ($focus) $where.=$wpdb->prepare(' AND p.ID=%d',$focus);
     if ($search!=='') {
         $like='%'.$wpdb->esc_like($search).'%';
@@ -305,37 +319,66 @@ function dashboard() {
     <h1>Calico Image Optimizer</h1>
     <?php if ($notice) echo '<div class="notice '.($notice[1]?'notice-error':'notice-success').'"><p>'.esc_html($notice[0]).'</p></div>';
     if (!$s['webp']) echo '<div class="notice notice-error"><p>Enable WebP in GD or Imagick to analyze images.</p></div>'; ?>
+    <section class="cio-settings">
+    <?php form_start('save',0,'','id="cio-settings"'); ?>
+    <div class="cio-line"><h2>Image settings</h2><span role="status" data-saved><?php echo $o['serve']?'Optimized delivery enabled':'Optimized delivery paused'; ?></span></div>
+    <div class="cio-switches">
+    <?php foreach ([
+        'serve'=>['Serve Optimized Images','Show optimized copies to visitors. Turn off to use available originals without losing optimized copies.'],
+        'auto_commit'=>['Automatically Optimize New Uploads','Approve and optimize future JPEG and PNG uploads without review. Originals are kept.']
+    ] as $key=>$copy) { ?>
+    <label class="cio-switch">
+        <input type="checkbox" role="switch" aria-label="<?php echo esc_attr($copy[0]); ?>" name="<?php echo esc_attr($key); ?>" <?php checked($o[$key]); ?>>
+        <span class="cio-track" aria-hidden="true"></span>
+        <span class="cio-on" aria-hidden="true"></span>
+        <strong><?php echo esc_html($copy[0]); ?></strong>
+        <span class="cio-help"><?php echo esc_html($copy[1]); ?></span>
+    </label>
+    <?php } ?>
+    </div>
+    <?php if ($s['recovery']) echo '<p class="cio-warning">Removed originals must be restored from their recovery ZIP before they can be served again.</p>'; ?>
+    <div class="cio-options">
+    <?php foreach (['quality'=>['Quality',40,100],'width'=>['Maximum width (px)',640,8192]] as $key=>$range)
+        printf('<label>%s <input name="%s" type="number" required min="%d" max="%d" value="%d"></label>',esc_html($range[0]),esc_attr($key),$range[1],$range[2],$o[$key]);
+    foreach (['auto'=>'Analyze new uploads automatically','backgrounds'=>'Optimize CSS backgrounds','loading'=>'Prioritize large images and lazy-load later images','avif'=>'Prefer smaller AVIF copies'.(!$s['avif']?' (encoder unavailable)':'')] as $key=>$label)
+        echo '<label><input type="checkbox" name="'.esc_attr($key).'" '.checked($o[$key],true,false).' '.disabled($key==='avif' && !$s['avif'],true,false).'> '.esc_html($label).'</label>'; ?>
+    </div>
+    <div class="cio-line"><span>Auto-optimization includes analysis. Quality and format changes apply to new previews.</span>
+    <?php submit_button('Save settings','primary','submit',false); ?></div>
+    </form></section>
     <section class="cio-head">
-    <div class="cio-line"><h2>Analyze → Review → Commit</h2>
+    <div class="cio-line"><h2>Image analysis</h2>
     <div class="cio-buttons"><?php
         if ($s['scan']) button('stop','Stop analysis');
         else button('scan','Analyze library',0,'',true);
         if ($s['pending'] || $s['scan']) button('tick','Run next batch');
     ?></div></div>
-    <p>Analysis creates previews only. Compare each image before committing. Originals stay forever unless you manually delete them with a verified backup.</p>
-    <?php if ($s['scan'] || $s['pending']) echo '<p>'.esc_html((int)($s['scan']['count'] ?? 0).' scanned · '.$s['pending'].' queued individually · WP-Cron processes up to four at a time. ').'<a href="">Refresh progress</a></p>'; ?>
+    <p>Analysis creates previews only. Compare individual previews, lock exceptions, or approve and optimize in bulk. Originals stay forever unless you manually delete them with a verified backup.</p>
+    <?php if (!$s['scan'] && $s['pending']) { ?>
+    <div id="cio-queue" data-total="<?php echo (int)$s['pending']; ?>">
+    <progress aria-label="Individual analysis queue" max="<?php echo (int)$s['pending']; ?>" value="0"></progress>
+    <p role="status"><?php echo (int)$s['pending']; ?> queued individually. WordPress processes up to four at a time.</p></div>
+    <?php } ?>
     <div class="cio-metrics"><?php
-    foreach (['Analyzed sources'=>$s['analysis_bytes'],'Preview storage'=>$s['preview_bytes'],'Originals kept'=>$s['retained'],'Committed copies'=>$s['disk'],'Potential download savings'=>$s['saved'],'Ready to reclaim'=>$s['reclaim'],'Removed from disk'=>$s['recovered']] as $label=>$value)
+    foreach (['Analyzed sources'=>$s['analysis_bytes'],'Preview storage'=>$s['preview_bytes'],'Originals kept'=>$s['retained'],'Optimized copies'=>$s['disk'],'Potential download savings'=>$s['saved'],'Ready to reclaim'=>$s['reclaim'],'Removed from disk'=>$s['recovered']] as $label=>$value)
         echo '<div>'.esc_html($label).'<b>'.esc_html(amount($value)).'</b></div>';
     ?></div>
-    <p>Preview savings across all sizes <b><?php echo esc_html(amount($s['potential'])); ?></b>. Committed totals count managed files. Removed bytes exclude any restored originals.</p>
-    <details><summary>Optimization settings</summary>
-    <?php form_start('save');
-    foreach (['quality'=>['Quality',40,100],'width'=>['Maximum width (px)',640,8192]] as $key=>$range)
-        printf('<label>%s <input name="%s" type="number" required min="%d" max="%d" value="%d"></label>',esc_html($range[0]),esc_attr($key),$range[1],$range[2],$o[$key]);
-    foreach (['auto'=>'Analyze new uploads automatically','serve'=>'Serve committed copies','backgrounds'=>'Optimize CSS backgrounds','loading'=>'Prioritize large images and lazy-load later images','avif'=>'Prefer smaller AVIF copies'.(!$s['avif']?' (encoder unavailable)':'')] as $key=>$label)
-        echo '<label><input type="checkbox" name="'.esc_attr($key).'" '.checked($o[$key],true,false).' '.disabled($key==='avif' && !$s['avif'],true,false).'> '.esc_html($label).'</label>';
-    submit_button('Save settings','primary','submit',false); ?>
-    </form><p>Changes to quality and format apply to new previews. Fine text uses at least 92. Turning serving off leaves native conversions in place.</p></details>
+    <p>Preview savings across all sizes <b><?php echo esc_html(amount($s['potential'])); ?></b>. Optimized totals count managed files. Removed bytes exclude any restored originals.</p>
+
     </section>
-    <?php bulk_panel(); ?>
+    <?php workflow_panel($s); bulk_panel(); ?>
     <div class="cio-line"><h2>Media bin · <?php echo (int)$total; ?></h2>
     <form method="get"><input type="hidden" name="page" value="calico-images"><input type="hidden" name="view" value="<?php echo esc_attr($view); ?>">
     <input aria-label="Search images" type="search" name="find" placeholder="Title, filename or ID" value="<?php echo esc_attr($search); ?>"><button class="button">Search</button></form></div>
     <nav><?php foreach ($filters as $key=>$label) echo '<a '.($key===$view?'aria-current="page"':'').' href="'.esc_url(bin_url(['view'=>$key])).'">'.esc_html($label).'</a>'; ?></nav>
-    <?php form_start('batch',0,'','id="cio-batch"'); ?>
-    <label><input type="checkbox" data-all> Select reviewed on this page</label>
-    <button class="button button-primary" disabled data-batch>Commit selected</button></form>
+    <?php
+    if ($view==='error' && !$focus && $search==='' && !$s['scan'] && ($retry=path_error_ids())) {
+        button('retry_paths','Retry '.count($retry).' thumbnail path errors',0,hash('sha256',implode(',',$retry)));
+        echo '<p>Queue previews across all issue pages. Elementor manages its own cached crops.</p>';
+    }
+    form_start('optimize_batch',0,'','id="cio-batch"'); ?>
+    <label><input type="checkbox" data-all> Select eligible images on this page</label>
+    <button class="button button-primary" disabled data-batch>Approve &amp; Optimize Selected</button></form>
     <p class="cio-feedback" role="status"></p>
     <div class="cio-cards"><?php foreach ($ids as $id) card((int)$id); ?></div>
     <?php if (!$ids) echo '<p>No matching images. <a href="'.esc_url(bin_url()).'">View all images</a></p>';

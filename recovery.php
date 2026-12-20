@@ -35,7 +35,7 @@ function archive_items($r) {
 function recovery_ready($id,$token) {
     $r=field($id,'result');
     ensure(!frozen($id) && !field($id,'stage') && !field($id,'pending') &&
-        !empty($r['reclaim']) && $r['token']===$token,'Commit and review the current version first.');
+        !empty($r['reclaim']) && $r['token']===$token,'Approve and optimize the current version first.');
     ensure(class_exists('ZipArchive'),'Enable the PHP ZIP extension for recovery.');
     ensure(!get_post_meta($id,'_wp_attachment_backup_sizes',true),'WordPress edit backups are present. Keep these originals.');
     validate_image($id,$r);

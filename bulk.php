@@ -116,7 +116,7 @@ function bulk_panel() {
         data-delete="<?php echo esc_attr(wp_create_nonce('cio_library_delete')); ?>"
         data-rollback="<?php echo esc_attr(wp_create_nonce('cio_library_rollback')); ?>">
         <div class="cio-line"><h2>Bulk originals &amp; recovery</h2><button type="button" class="button" data-scan>Find eligible images</button></div>
-        <p>Across all pages and filters. Only reviewed, committed versions qualify. Locked, excluded, queued and newly staged images are skipped.</p>
+        <p>Across all pages and filters. Includes bulk and automatic optimizations. Only optimized versions with recovery data qualify. Locked, excluded, queued and newly staged images are skipped.</p>
         <?php if (!class_exists('ZipArchive')) echo '<p class="cio-warning">PHP ZIP is required for backup and recovery.</p>'; ?>
         <div class="cio-split">
           <div><strong>1. Save one recovery ZIP</strong>

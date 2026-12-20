@@ -208,7 +208,7 @@
     } while(cursor);
     eligible=rows;
     el('[data-summary]').textContent=rows.length+' eligible images · '+fmt(total(rows))+' of originals.';
-    notify(rows.length?'Only the versions in this list will be included.':'No eligible images. Review and commit previews first.');
+    notify(rows.length?'Only the versions in this list will be included.':'No eligible images. Approve and optimize previews first.');
   });
   save.onclick=()=>run(download);
   input.onchange=()=>{resetPlan();notify('');};
@@ -245,8 +245,8 @@
     }
     el('[data-warning]').textContent=deleting
       ? 'Keep this ZIP off site and the plugin active for old links. Each image is processed separately. Stopping does not undo completed removals.'
-      : 'Restores original files and metadata. Committed delivery stays active. Allow enough free disk space.';
-    el('[data-label]').textContent=deleting?'I saved this ZIP and want to delete the listed originals.':'I want to restore the selected originals.';
+      : 'Restores original files and metadata. Delivery settings stay unchanged. Allow enough free disk space.';
+    el('[data-label]').textContent=deleting?'I visually checked the listed versions, saved this ZIP and want to delete the listed originals.':'I want to restore the selected originals.';
     apply.textContent=deleting?'Delete verified originals':'Roll back deletion';
     apply.classList.toggle('cio-danger',deleting);
     plan.hidden=false;
